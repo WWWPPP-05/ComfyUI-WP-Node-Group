@@ -101,14 +101,47 @@ def _audio(latent):
 
 
 def _video_tail_blocks(latent, n):
+    """提取上一段「可见区」尾部 n 帧（精确到时间片）的视频块。
+
+    关键修正（原实现取「总时长 - n」定位尾部）：
+    上一段的 latent 被桥接扩帧成「可见区 + context 缓冲」，其可见区才对应上一段
+    真实播放的画面；context 缓冲属于下一段生成、必须被裁掉。若按 total - steps
+    定位尾部，对「可见区比总时长短」的段（如 124 帧可见 + 22 帧 context 的段 2），
+    会采到「本应出现在接缝之后」的 context 区帧，导致引导帧与下一段首帧错位、
+    接缝跳变。改为先按可见区像素帧精确回算尾部时间片，再向下对齐到 5 的整数倍
+    （时间片相位），确保采到的就是上一段真实末尾的 7 个时间片。
+
+    二次修正（2026-11-27）：桥接过的段（段2起）布局是
+    [crop 头部引导缓冲][visible 可见区][tail 余量]，可见区从 crop 帧才开始，
+    而非第 0 帧。旧实现按 visible 从头定位，段1→段2 正确（段1 无垫片），
+    段2→段3 起引导帧固定错位 crop 帧（3s 段错位 34 帧≈1.4s）——这正是
+    「第一、二段衔接正常，后续接缝跳变」的根因。修正：可见区末尾 = crop+visible。
+    """
     video = _video(latent)
     total = int(video.shape[2])
     steps = _steps_for_frames(n)
     if steps is None or steps > total:
         raise ValueError(f"H3段间衔接：上下文帧数 {n} 不对齐 H3 时间网格（可选 {list(CONTEXT_FRAME_CHOICES)}）")
-    start = total - steps
-    if start % 5 != 0:
-        raise ValueError(f"H3段间衔接：上一段时长（{total} 个时间片）与上下文 {n} 帧不对齐，无法正确续接")
+    # 可见区末尾（不含）像素帧：桥接段 = crop + visible（跳过头部引导垫片）；
+    # 未桥接段（段1）整段都是可见区，末尾即总帧数
+    meta = latent.get("wp_h3_bridge") if isinstance(latent, dict) else None
+    if isinstance(meta, dict) and meta and int(meta.get("visible", 0)) > 0:
+        end_px = int(meta.get("crop", 0)) + int(meta.get("visible", 0))
+    else:
+        end_px = _pixel_frames(total)
+    # 尾部时间片 = 覆盖 end_px 帧所需的最少时间片数
+    end_steps = 0
+    while end_steps < total and _pixel_frames(end_steps + 1) <= end_px:
+        end_steps += 1
+    if end_steps < steps:
+        end_steps = steps
+    start = end_steps - steps
+    # 时间片相位向下对齐到 5 的整数倍（FRAME_PER_TOKEN 以 5 为周期，保证与
+    # 官方 chunk 相位一致，避免引导帧混入错位内容）
+    while start > 0 and start % 5 != 0:
+        start -= 1
+    if start + steps > total:
+        start = total - steps
     if start < 0:
         raise ValueError("H3段间衔接：上一段太短，无法提取上下文")
     blocks = [video[:1, :, start + k:start + k + 1].clone() for k in range(steps)]
@@ -118,22 +151,47 @@ def _video_tail_blocks(latent, n):
 
 
 def _audio_tail_sync(latent, covered):
-    """取上一段尾部音频 latent，长度与视频钉入窗口 covered 像素帧同轴对齐。
+    """取上一段「可见区」尾部音频 latent，长度与视频钉入窗口 covered 像素帧同轴对齐。
 
     音频 latent 帧率 40 / 像素帧率 24 → 每像素帧 5/3 个音频 latent 帧，
     与官方 FRAME_RESCALE 一致；整段挂到 0 号关键帧后，音频与头部画面同起点。
+
+    与 _video_tail_blocks 同理，音频也是「可见 + context」全长，须按可见区像素帧
+    回算可见音频时长，再取其末尾 covered 帧；否则会把 context 缓冲区的音频
+    （本应被裁掉）当上一段尾部喂给下一段，导致接缝后音画错位/回声。
+
+    二次修正（2026-11-27）：桥接段（段2起）可见音频区从 crop 帧才开始
+    （与 _video_tail_blocks 同一根因），定位须按 [crop, crop+visible) 换算，
+    否则音频引导错位约 crop/24 秒，与画面错轴。
     """
     audio = _audio(latent)
     if audio is None:
         return None, 0
     total_t = int(audio.shape[-1])
+    # 可见音频区间 [start_t, end_t)：桥接段按 [crop, crop+visible) 像素帧换算；
+    # 未桥接段（段1）整段可见，退化总帧数
+    meta = latent.get("wp_h3_bridge") if isinstance(latent, dict) else None
+    if isinstance(meta, dict) and meta and int(meta.get("visible", 0)) > 0:
+        start_px = int(meta.get("crop", 0))
+        end_px = start_px + int(meta.get("visible", 0))
+    else:
+        start_px = 0
+        end_px = _pixel_frames(_video(latent).shape[2]) if _video(latent).ndim == 5 else 0
+    start_t = int(round(start_px * AUDIO_HZ / FPS))
+    end_t = int(round(end_px * AUDIO_HZ / FPS))
+    if end_t <= 0 or end_t > total_t:
+        end_t = total_t
+    if start_t >= end_t:
+        start_t = max(0, end_t - 1)
     rt = int(round(covered * AUDIO_HZ / FPS))
     if rt < 1:
         return None, 0
-    if rt > total_t:
-        rt = total_t
-    start = total_t - rt
-    return audio[:1, ..., start:total_t].clone(), rt
+    if rt > end_t - start_t:
+        rt = end_t - start_t
+    if rt < 1:
+        return None, 0
+    start = end_t - rt
+    return audio[:1, ..., start:end_t].clone(), rt
 
 
 def _expand_latent(latent, context_frames):
@@ -300,10 +358,26 @@ class H3SegmentBridge:
         blocks, offsets, covered = _video_tail_blocks(prev_latent, n)
         seam = _clamp_seam_redraw(seam_redraw)
 
+        # 当前段「请求可见帧数」：latent 本身已在 17k+5 网格（_seconds_to_length
+        # 已 snap），_pixel_frames(total_t) 精确等于请求帧数（如 8s→192、3s→73）。
+        # 这是「导出帧数」的唯一基准，与采样长度解耦。
+        request_frames = _pixel_frames(int(_video(latent).shape[2]))
+
         # 多生成：扩展 latent，头部留出引导缓冲帧
-        visible = _pixel_frames(int(video.shape[2]))
         out_latent, sample_frames = _expand_latent(latent, n)
-        tail_frames = max(0, sample_frames - covered - visible)
+        # 【B+A 时长对齐】采样长度与导出帧数解耦：
+        #   - sample_frames = 向上对齐后的「visible+context」（保证采样长度 ≥
+        #     crop+visible，锚区完整，接缝无痕不变）；
+        #   - visible_export = request_frames（请求的精确帧数）；
+        #   - tail_frames = sample_frames - covered - request_frames（= 向上对齐
+        #     产生的 align 余量，如 192+22=214→226 的 12 帧），由拼接节点裁掉。
+        # 效果：成片总时长 = Σ request_frames（精确等于分段请求时长总和），
+        #   消除 v9 把 align 余量并入 free region 导致的每段 +12 帧膨胀。
+        # 接缝无痕不受影响：对齐方向不变（仍向上，保证锚区完整），只把「多出的
+        #   align 余量」在导出端裁掉；v5 反转（裁上段尾）与锚区 crop 逻辑原样保留。
+        tail_frames = max(0, sample_frames - covered - request_frames)
+        # visible 记录请求的精确帧数，供下一段引导 _video_tail_blocks 定位可见区末尾
+        visible_export = request_frames
 
         # 关键帧：7 个视频块钉到头部缓冲帧（正索引，官方原生支持）；
         # 上一段尾部音频整段挂在 0 号关键帧上，与头部画面同一时间起点 → 音画同步
@@ -332,7 +406,7 @@ class H3SegmentBridge:
         out_latent["wp_h3_bridge"] = {
             "crop": int(covered),
             "tail": int(tail_frames),
-            "visible": int(visible),
+            "visible": int(visible_export),
             "sample": int(sample_frames),
             "seam": float(seam),
         }

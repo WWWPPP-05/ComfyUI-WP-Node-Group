@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""H3 视频拼接 v4：无限续接版。逐段 VAE 解码成画面后裁剪拼接，输出完整视频 + 音频。
+"""H3 视频拼接 v5：无限续接版。逐段 VAE 解码成画面后裁剪拼接，输出完整视频 + 音频。
 
 v2：读取段间衔接节点写进 latent 的 wp_h3_bridge 元数据（头部裁 crop / 尾部裁 tail），音频同步裁剪，
 未携带元数据的段回退 crop_frames 输入。
@@ -26,6 +26,20 @@ v4（2026-11-23）三项改动：
    前真实帧），会产生不同的 pad 内容，无法保证逐元素一致；且当前桥接段 tail=12 帧
    < 5 片（=17 帧尾 chunk 安全界）时尾裁本身也不触发，尾部浪费仅 ~11% 且不可省。
    解码后实测帧数兜底：不足导出窗口自动回退整段解码，绝不输出错帧。
+   【v5 反转后 trim 不再触发】：v5 起带桥接元数据的段不再裁自己头部（裁的是上一段
+   尾部），头裁路径无适用段；代码保留供无元数据 fallback 段与未来兼容。
+
+v5（2026-12-02，接缝可见区反转——「糊尾接锐头」根治第二刀）：
+带 wp_h3_bridge 元数据的段**不再裁自己头部 crop 帧（锚区），改为裁上一段导出尾部
+同样数量的帧**（视频 + 音频同步），对标 Director apply_latent_continue 的
+prev_export_trim 语义。此前 v2-v4 裁「当前段头部」的致命问题：锚区（上一段尾部硬
+拷贝 + SelfLift 动态 remask 重绘细化区）整段被裁掉，成片接缝显示的是「上一段采样
+终点的糊尾」拼「锚区之后的锐头」——细化成果进不了成片，清晰度突变无法消除。
+反转后：接缝两侧同源（上一段导出到锚区起点为止，当前段从锚区起步导出），
+糊尾不再出现在接缝可见处，清晰度从锚区细化水平自然过渡到段内水平。
+时间轴严格连续：上一段导出末帧时序 = sample-crop，锚区首帧 = 同一时序的硬拷贝块
+起点；总成片长度与旧逻辑完全一致（每对相邻段转移 crop 帧的裁剪对象，不增不减）。
+无元数据的 fallback 段（未接衔接节点）保持旧「裁自己头部」语义不变。
 
 耗时说明：本节点耗时主体 = 逐段 H3 VAE 解码（36 层 ViT3D、fp32、时空分块，8G 卡
 空间上 4×2=8 块/行、时间上约 7 chunk），桥接段按"可见+context+align"全长采样解码
@@ -187,6 +201,43 @@ class H3VideoConcat:
             wf = wf[..., :want].clone()
         return {"waveform": wf, "sample_rate": sr}
 
+    @staticmethod
+    def _normalize_loudness(waveform, target_rms=0.08, floor_rms=0.001):
+        """RMS 响度归一化：把整段波形缩放到统一目标电平。
+
+        目标 RMS 取 0.08（约 -22dBFS），对多段独立生成的音频，统一响度基准可消除
+        段间音量突变（"突然变大声/变小声"）。极静音段（RMS < floor_rms）跳过，避免
+        把底噪放大成可闻噪声。
+        返回原对象（就地缩放）；waveform 形状 [channels, samples]。
+        """
+        if waveform is None or int(waveform.shape[-1]) == 0:
+            return waveform
+        rms = torch.sqrt(torch.mean(waveform.float().square(), dim=-1, keepdim=True))
+        # 按通道独立归一化；静音通道保持原样
+        gain = torch.where(rms > floor_rms, target_rms / rms.clamp_min(floor_rms),
+                           torch.ones_like(rms))
+        return waveform * gain.to(waveform.dtype)
+
+    @staticmethod
+    def _crossfade(a, b, fade_samples):
+        """拼接点无重叠短交叉淡化：a 的尾部 fade-out、b 的头部 fade-in。
+
+        消除各段音频硬切（torch.cat）产生的波形相位断裂爆音。不改变总时长，
+        只在拼接点两侧各做 fade_samples 个采样的余弦渐变，让 a 平滑收尾、b 平滑起头，
+        接缝处形成一个极短的无爆音过渡。
+        waveform 形状 [channels, samples]；返回各自原地淡化后的张量。
+        """
+        n = int(fade_samples)
+        if n <= 0:
+            return a, b
+        # 余弦窗：fade-out 从 1 平滑降到 0（a 尾部），fade-in 从 0 平滑升到 1（b 头部）
+        half = torch.arange(1, n + 1, device=a.device, dtype=a.dtype) / (n + 1)
+        fade_out = (0.5 * (1.0 + torch.cos(torch.pi * half))).unsqueeze(0)  # [1, n]
+        fade_in = (0.5 * (1.0 - torch.cos(torch.pi * half))).unsqueeze(0)   # [1, n]
+        a[..., -n:] = a[..., -n:] * fade_out
+        b[..., :n] = b[..., :n] * fade_in
+        return a, b
+
     def concat(self, crop_frames, video_vae, audio_vae=None, latent_1=None,
                latent_2=None, latent_3=None, latent_4=None, latent_5=None,
                latent_6=None, latent_7=None, latent_8=None, latent_9=None,
@@ -214,14 +265,31 @@ class H3VideoConcat:
                 # 接了段间衔接节点：以元数据为准（头部 crop + 尾部 align 超出）
                 crop = max(0, int(meta.get("crop", 0)))
                 tail = max(0, int(meta.get("tail", 0)))
+                # v5 接缝反转：带桥接的段不裁自己头部锚区，改为裁上一段尾部 crop 帧
+                seam_prev = i > 0 and crop > 0
             else:
                 crop = fallback_crop if i > 0 else 0
                 tail = 0
+                seam_prev = False  # 无元数据段保持旧语义：裁自己头部
 
-            # v4 trim：latent 级预裁剪成功则只解码保留区附近，失败/不适用走整段解码
+            # ── v5 接缝可见区反转：裁上一段导出尾部 crop 帧（视频 + 音频同步）──
+            # 上一段导出末帧时序 = sample - crop，与本段锚区首帧（硬拷贝块起点）
+            # 同一时序 → 时间轴严格连续；锚区（动态 remask 细化区）从此进入成片。
+            if seam_prev and images_list:
+                prev_imgs = images_list[-1]
+                prev_frames = int(prev_imgs.shape[0])
+                cut = min(crop, prev_frames - 1)  # 至少保留 1 帧
+                if cut > 0:
+                    images_list[-1] = prev_imgs[:-cut].clone()  # clone 释放整段解码缓冲 view
+                    if audios:
+                        audios[-1] = self._trim_audio_tail(audios[-1], prev_frames - cut)
+                    print(f"[H3拼接 v5] 段{i}→段{i+1} 接缝反转：段{i} 尾部裁 {cut} 帧，段{i+1} 锚区（{cut} 帧）保留导出")
+
+            # v4 trim：latent 级预裁剪成功则只解码保留区附近，失败/不适用走整段解码。
+            # v5 反转后带元数据段不再裁自己头部 → trim 无适用段，仅 fallback 路径可达。
             imgs = None
-            crop_a, tail_a = crop, tail
-            if trim and meta is not None:
+            crop_a, tail_a = (0, tail) if seam_prev else (crop, tail)
+            if trim and meta is not None and not seam_prev:
                 res = self._trim_tokens(seg, meta)
                 if res is not None:
                     t_latent, head_skip = res
@@ -232,7 +300,7 @@ class H3VideoConcat:
                         imgs = None
             if imgs is None:
                 imgs = self._decode_video(video_vae, seg)
-                crop_a, tail_a = crop, tail
+                crop_a, tail_a = (0, tail) if seam_prev else (crop, tail)
 
             total = int(imgs.shape[0])
             if crop_a > 0:
@@ -256,20 +324,33 @@ class H3VideoConcat:
             if audio_vae is not None:
                 # 音频始终从原段 latent 解码（音频解码成本极低，不值得预裁剪）
                 aud = self._decode_audio(audio_vae, seg)
-                if crop > 0:
+                if crop > 0 and not seam_prev:
                     aud = self._trim_audio_head(aud, crop)
                 if tail > 0:
                     aud = self._trim_audio_tail(aud, int(imgs.shape[0]))
                 if isinstance(aud, dict) and aud.get("waveform") is not None:
                     if offload and aud["waveform"].device.type != "cpu":
                         aud = {"waveform": aud["waveform"].cpu(), "sample_rate": aud["sample_rate"]}
+                    # 【方案A-1】响度归一化：每段音频统一 RMS 电平，消除段间音量突变
+                    aud["waveform"] = self._normalize_loudness(aud["waveform"])
                     audios.append(aud)
 
         images = torch.cat(images_list, dim=0)
 
         if audios:
             sr = int(audios[0].get("sample_rate", 32000))
-            waveform = torch.cat([a["waveform"] for a in audios], dim=-1)
+            # 【方案A-2】接缝交叉淡化：相邻段拼接点做无重叠短淡入淡出，消除硬切爆音
+            fade_samples = int(round(0.02 * sr))  # 20ms 交叉淡化
+            if len(audios) > 1 and fade_samples > 0:
+                wfs = [a["waveform"] for a in audios]
+                for i in range(len(wfs) - 1):
+                    # 前段尾 fade-out、后段头 fade-in；各自时间片数不足 fade 时按整段缩到可处理长度
+                    n = min(fade_samples, int(wfs[i].shape[-1]), int(wfs[i + 1].shape[-1]))
+                    if n > 0:
+                        wfs[i], wfs[i + 1] = self._crossfade(wfs[i].clone(), wfs[i + 1].clone(), n)
+                waveform = torch.cat(wfs, dim=-1)
+            else:
+                waveform = torch.cat([a["waveform"] for a in audios], dim=-1)
             audio = {"waveform": waveform, "sample_rate": sr}
         else:
             audio = {}

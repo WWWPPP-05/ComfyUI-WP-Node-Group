@@ -220,6 +220,10 @@ class AssetLibraryManager:
         self._migration_status: Dict = {"migrating": False, "stage": None}
         self._migration_lock = threading.Lock()
 
+        # 后台任务暂停门：工作流运行期间置位清除，暂停「文件系统校准」等重 I/O 任务
+        self._calibrate_gate = threading.Event()
+        self._calibrate_gate.set()
+
         if base_path is not None:
             self.base_path = base_path
         else:
@@ -2180,6 +2184,16 @@ class AssetLibraryManager:
             return False, payload
         return _win_copy_to_clipboard([], dib_bytes=payload)
 
+    def pause_background(self):
+        """暂停后台重 I/O 任务（文件系统校准、缩略图补齐等）。
+
+        工作流运行期间调用，让资产库让出 I/O/CPU 给采样。幂等、线程安全。"""
+        self._calibrate_gate.clear()
+
+    def resume_background(self):
+        """恢复后台重 I/O 任务。幂等。"""
+        self._calibrate_gate.set()
+
     def sync_with_filesystem(self) -> Dict:
         """
         全库校准：检测用户在文件系统中对素材的改名/删除操作，并同步账本
@@ -2191,6 +2205,13 @@ class AssetLibraryManager:
         4. 配不上的丢失记录 = 文件被删除，自动从库中移除
         5. 配不上的孤儿 = 全新文件，不自动入库（由用户手动扫描入库）
         """
+        # 工作流运行期间暂停校准：全库 os.walk + 哈希配对会与采样抢 I/O/CPU。
+        # 暂停门被清除时直接返回「跳过」，让前端知道本次未执行（不报错、不打扰）。
+        if not self._calibrate_gate.is_set():
+            return {"success": True, "paused": True, "renamed": 0, "removed": 0,
+                    "deduped": 0, "removed_projects": 0, "removed_categories": 0,
+                    "skipped": 0, "orphans": 0}
+
         if not os.path.isdir(self.base_path):
             return {"success": False, "error": f"素材库目录不存在: {self.base_path}"}
         

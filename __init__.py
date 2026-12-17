@@ -29,6 +29,7 @@ from .nodes.三图组合节点 import WPThreeImageCombo
 from .nodes.H3段间衔接节点 import H3SegmentBridge
 from .nodes.H3视频拼接节点 import H3VideoConcat
 from .nodes.H3分段编排节点 import H3SegmentDirector
+from .nodes.H3SelfLift采样节点 import H3SelfLiftSampler
 
 # 导入资产库模块（注册API路由）
 from .nodes import 资产库节点
@@ -61,6 +62,7 @@ NODE_CLASS_MAPPINGS = {
     "WP_H3SegmentBridge": H3SegmentBridge,
     "WP_H3VideoConcat": H3VideoConcat,
     "WP_H3SegmentDirector": H3SegmentDirector,
+    "WP_H3SelfLift": H3SelfLiftSampler,
 }
 
 whale_emoji = chr(0x1F433)
@@ -93,6 +95,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "WP_H3SegmentBridge": f"{whale_emoji} WP H3段间衔接",
     "WP_H3VideoConcat": f"{whale_emoji} WP H3视频拼接",
     "WP_H3SegmentDirector": f"{whale_emoji} WP H3分段编排",
+    "WP_H3SelfLift": f"{whale_emoji} WP H3 SelfLift双采",
 }
 
 WEB_DIRECTORY = "./js"

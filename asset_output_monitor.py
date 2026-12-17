@@ -54,6 +54,9 @@ class OutputFolderMonitor:
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        # 暂停门：工作流运行期间置位（clear = 暂停扫描），避免监测 os.walk 与采样抢 I/O/CPU
+        self._run_gate = threading.Event()
+        self._run_gate.set()
 
         self.output_path: Optional[str] = None   # 已配置的输出目录（绝对路径）
         self.status = "stopped"                  # stopped / watching / invalid
@@ -159,6 +162,17 @@ class OutputFolderMonitor:
         self.status = "stopped"
         self._last_snapshot = {}
 
+    def pause(self):
+        """暂停监测扫描（工作流运行期间调用，避免与采样抢 I/O/CPU）。
+
+        清除暂停门后监测循环会阻塞等待，不执行 os.walk 快照，也不推送变化。
+        幂等、线程安全，可与 resume() 配对使用。"""
+        self._run_gate.clear()
+
+    def resume(self):
+        """恢复监测扫描。幂等。"""
+        self._run_gate.set()
+
     def _monitor_loop(self):
         """持续监测输出文件夹：快照对比 + 防抖 + 变化推送"""
         poll = POLL_INTERVAL
@@ -175,6 +189,11 @@ class OutputFolderMonitor:
                     print(f"[WP输出监测] 输出文件夹无法访问，暂停监测：{path}")
                 self.status = "invalid"
                 self._stop_event.wait(INVALID_RETRY)
+                continue
+
+            # 工作流运行期间暂停：阻塞在暂停门上，不扫描、不推送，把 I/O/CPU 让给采样
+            if not self._run_gate.is_set():
+                self._run_gate.wait()
                 continue
 
             self.status = "watching"

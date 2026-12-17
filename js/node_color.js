@@ -34,6 +34,9 @@ const NODE_TYPES = [
     "WP_ImageSelector",                    // 🐳 WP 图片选择器
     "WP_SimpleCanvas",       // 🐳 WP 简易画板
     "WP_ThreeImageCombo",    // 🐳 WP 三图组合
+    "WP_H3SegmentDirector",  // 🐳 WP H3分段编排
+    "WP_H3SegmentBridge",    // 🐳 WP H3段间衔接
+    "WP_H3VideoConcat",      // 🐳 WP H3视频拼接
     // 注：WP_Annotate（注释节点）是自绘透明便签，不走此列表，
     // 其默认背景色 import 了下方 HEADER_COLOR，改主题色只需改一处。
 ];

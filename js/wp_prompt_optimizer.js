@@ -3,22 +3,20 @@ import { api } from "../../scripts/api.js";
 
 // ═══════════════════════════════════════════════
 // 🐳 WP 提示词优化 · 前端
-// 复刻「提示词对话」节点的前端交互（无聊天面板部分）：
-// - 弹性面板：输入框随节点拉伸自适应、底部工具栏固定停靠节点最底部
-//   （输入值实时同步进隐藏的「提示词输入」widget，随工作流持久化）
+// - 「提示词输入」使用 ComfyUI 官方原生 multiline 文本框（不自定义 textarea，
+//   官方文本框自带可连线 socket，既能直接输入也能接文本连线）
+// - 底部工具栏：⚙ 设置 / 仅输出内容 / 卸载模型 按钮（DOM widget 展示）
 // - ⚙ 设置弹窗：API 地址/Key/模型/token/种子 + 图像输入数量（写入「API配置」「图像数量」widget 持久化）
 // - 图片端口显隐：按「图像数量」widget 动态增删 图片1..10 输入端口
 // - 仅输出内容 / 卸载模型 开关按钮（读写同名 widget）
 // - 技能下拉框热刷新（与原节点共用 /wp_node/prompt_agent/skills 接口）
 // ═══════════════════════════════════════════════
 
-// 需要隐藏的内部 widget（面板上只留「使用技能」下拉框；
-// 「提示词输入」由弹性面板里的 textarea 同步写入）
+// 需要隐藏的内部 widget（「提示词输入」不再隐藏，改用官方原生输入框；
+// 其余参数面板不展示，由底部按钮/弹窗读写）
 const HIDDEN_WIDGETS = [
-    "提示词输入", "最大生成token", "温度", "top_p", "top_k", "重复惩罚", "输出think块", "API配置", "仅输出内容", "图像数量", "卸载模型",
+    "最大生成token", "温度", "top_p", "top_k", "重复惩罚", "输出think块", "API配置", "仅输出内容", "图像数量", "卸载模型",
 ];
-
-const WIDGET_INPUT = "提示词输入";
 
 const WIDGET_API_CFG = "API配置";
 const WIDGET_IMAGE_COUNT = "图像数量";
@@ -36,10 +34,9 @@ function ensureStyle() {
     const s = document.createElement("style");
     s.id = STYLE_ID;
     s.textContent = `
-      /* 弹性面板根容器：填满节点剩余高度；输入框自适应、工具栏钉底 */
+      /* 底部工具栏根容器：只承载工具按钮，随内容自然高度（不撑满节点） */
       .wp-opt-root {
         width: 100%;
-        height: 100%;
         box-sizing: border-box;
         padding: 4px;
         display: flex;
@@ -47,20 +44,9 @@ function ensureStyle() {
         gap: 6px;
         font-family: 'Segoe UI','Microsoft YaHei',sans-serif;
         pointer-events: auto;
-        min-height: 0; /* 关键：让 flex 子项能正确收缩 */
       }
-      .wp-opt-input {
-        flex: 1 1 auto;       /* 输入框占满剩余空间，随节点拉伸自适应 */
-        min-height: 40px;
-        width: 100%; box-sizing: border-box; resize: none;
-        background: #1a1a1c; border: 1px solid #333; border-radius: 8px;
-        color: #e0e0e0; padding: 6px 8px; font-size: 12px;
-        font-family: inherit; outline: none;
-      }
-      .wp-opt-input:focus { border-color: #662ad5; }
-      .wp-opt-input::placeholder { color: #5c5c60; }
       .wp-opt-bar {
-        flex: 0 0 auto;      /* 工具栏固定高度，始终停靠面板最底部 */
+        flex: 0 0 auto;      /* 工具栏固定高度 */
         display: flex; align-items: center; gap: 6px;
         width: 100%; box-sizing: border-box; padding: 2px 0;
         pointer-events: auto;
@@ -141,6 +127,39 @@ function hideWidget(node, name) {
     if (w) {
         w.hidden = true;
         w.computeSize = () => [0, 0];
+    }
+}
+
+// 收紧「提示词输入」官方 multiline 文本框的初始高度：
+// 官方文本框默认渲染得偏高（约 6+ 行），把它压成紧凑的 ~4 行高度，
+// 让节点初始高度贴近内容，不出现大片空白。
+function compactInputWidget(node) {
+    const w = node.widgets ? node.widgets.find((x) => x.name === "提示词输入") : null;
+    if (!w) return;
+    const ta = w.inputEl || (w.element && w.element.querySelector("textarea"));
+    if (ta) {
+        ta.rows = 4;
+        ta.style.height = "80px";
+        ta.style.minHeight = "60px";
+        ta.style.resize = "vertical";
+    }
+}
+
+// 用节点自身的 computeSize() 重算总高度并写回 node.size，
+// 消除旧工作流快照里残留的过大高度（renderedSize = max(node.size[1], contentHeight)，
+// 只改 widget 高度无法让 node.size[1] 收缩，必须显式写回）。
+function fitNodeHeight(node) {
+    if (!node || typeof node.computeSize !== "function") return;
+    try {
+        const s = node.computeSize();
+        if (Array.isArray(s) && s.length >= 2 && Number.isFinite(s[1])) {
+            const targetH = Math.ceil(s[1]);
+            if (node.size && Math.abs(node.size[1] - targetH) > 1) {
+                node.size[1] = targetH;
+            }
+        }
+    } catch (e) {
+        /* 收缩失败不影响功能 */
     }
 }
 
@@ -308,44 +327,14 @@ function openSettingsDialog(node) {
     inputs.api_url.focus();
 }
 
-// 构建弹性面板 DOM widget：输入框（自适应）+ 底部工具栏（⚙ 设置 / 仅输出内容 / 卸载模型）。
-// 输入值实时同步进隐藏的「提示词输入」widget（直改 value 不触发 onWidgetChanged，无回环），
-// 随工作流/画布快照持久化；节点重建后由 setupNode/onConfigure 回填。
+// 构建底部工具栏 DOM widget（⚙ 设置 / 仅输出内容 / 卸载模型）。
+// 「提示词输入」已改用官方原生 multiline 文本框，不再自定义 textarea，
+// 输入值与连线均由官方 widget 自身处理，无需额外同步逻辑。
 function buildPanel(node) {
     const root = document.createElement("div");
     root.className = "wp-opt-root";
 
-    // 输入框：flex:1 占满面板剩余高度，节点拉伸时自适应变高/变矮
-    const textarea = document.createElement("textarea");
-    textarea.className = "wp-opt-input";
-    textarea.placeholder = "输入待优化的提示词…（开头可用 /技能名 切换技能，/help 查看技能清单）";
-    root.appendChild(textarea);
     node._wpOpt = node._wpOpt || {};
-    node._wpOpt.inputEl = textarea;
-
-    // 输入实时同步进隐藏 widget（值随工作流保存；程序清空 value 不触发 input，无回环）
-    textarea.addEventListener("input", () => {
-        const w = node.widgets ? node.widgets.find((x) => x.name === WIDGET_INPUT) : null;
-        if (w) w.value = textarea.value;
-    });
-    // 从隐藏 widget 回填输入框（画布切换/重载/undo 恢复场景）
-    node._wpOpt.restoreInput = () => {
-        const w = node.widgets ? node.widgets.find((x) => x.name === WIDGET_INPUT) : null;
-        const v = String((w && w.value) || "");
-        if (textarea.value !== v) textarea.value = v;
-    };
-    node._wpOpt.restoreInput();
-
-    // 文本连线状态反馈：接入连线时输入框置灰（运行时使用连线内容），拔线自动恢复
-    node._wpOpt.syncInputLinkState = () => {
-        const inp = node.inputs ? node.inputs.find((i) => i.name === WIDGET_INPUT) : null;
-        const linked = !!(inp && inp.link !== null && inp.link !== undefined);
-        textarea.disabled = linked;
-        textarea.placeholder = linked
-            ? "已接入文本连线，运行时使用连线内容"
-            : "输入待优化的提示词…（开头可用 /技能名 切换技能，/help 查看技能清单）";
-    };
-    node._wpOpt.syncInputLinkState();
 
     const bar = document.createElement("div");
     bar.className = "wp-opt-bar";
@@ -445,13 +434,13 @@ function buildPanel(node) {
         openSettingsDialog(node);
     });
 
-    // 弹性布局（与原节点聊天面板同一机制）：面板自动填满节点剩余高度，
-    // 输入框 flex:1 自适应、工具栏钉底；节点拉伸即变大、缩小不小于最小高度。
-    // 注意：不要覆盖 computeSize，否则会退化为固定高度，拉伸时内容越出节点。
+    // 工具栏 DOM widget：锁定为自然高度（仅工具按钮行），既不撑满节点、
+    // 也不贪婪吸收节点剩余空白——配合 fitNodeHeight 让工具栏贴合内容底部。
     node.addDOMWidget("wp_opt_panel", "wp_opt_panel", root, {
         serialize: false,
         hideOnZoom: false,
-        getMinHeight: () => 96, // 输入框最小 40 + 工具栏 32 + 间距
+        getMinHeight: () => 36, // 仅工具栏一行
+        getMaxHeight: () => 36, // 锁死上限 = 下限，禁止弹性吸收剩余空白
     });
 }
 
@@ -478,31 +467,29 @@ function setupNode(node) {
     ensureStyle();
     HIDDEN_WIDGETS.forEach((n) => hideWidget(node, n));
     node.size[0] = Math.max(node.size[0] || 0, 400);
-    // 节点初始高度（面板最小 96 + 标题/下拉框约 70），后续拉伸由布局引擎弹性分配
-    node.size[1] = Math.max(node.size[1] || 0, 180);
+    compactInputWidget(node);
     buildPanel(node);
     refreshSkillCombo(node);
     syncImageInputs(node);
 
-    // 监听 widget 改动：「图像数量」→ 同步图片端口；「提示词输入」被外部
-    // （undo/redo 等）改动 → 回填输入框；值相同跳过，避免与 input 事件回环
+    // 节点创建后收缩到内容实际高度（消除旧快照残留的过大高度 + 官方输入框默认偏高）
+    requestAnimationFrame(() => fitNodeHeight(node));
+
+    // 监听 widget 改动：「图像数量」→ 同步图片端口（「提示词输入」为官方
+    // 原生文本框，值由官方 widget 自身维护，无需回填自定义输入框）
     const origCB = node.onWidgetChanged;
     node.onWidgetChanged = function (name, value, widget) {
         if (origCB) origCB.apply(this, arguments);
         if (name === WIDGET_IMAGE_COUNT) syncImageInputs(this);
-        if (name === WIDGET_INPUT && this._wpOpt && this._wpOpt.restoreInput) {
-            this._wpOpt.restoreInput();
-        }
     };
 
-    // 连线变化：刷新「卸载模型」按钮可用状态 + 文本连线输入框置灰状态
+    // 连线变化：刷新「卸载模型」按钮可用状态
     const origConn = node.onConnectionsChange;
     node.onConnectionsChange = function () {
         if (origConn) origConn.apply(this, arguments);
         try {
-            if (this._wpOpt) {
-                if (this._wpOpt.unloadBtnSync) setTimeout(() => this._wpOpt.unloadBtnSync(), 0);
-                if (this._wpOpt.syncInputLinkState) setTimeout(() => this._wpOpt.syncInputLinkState(), 0);
+            if (this._wpOpt && this._wpOpt.unloadBtnSync) {
+                setTimeout(() => this._wpOpt.unloadBtnSync(), 0);
             }
         } catch (e) {
             /* 刷新失败不影响连线 */
@@ -522,18 +509,19 @@ app.registerExtension({
             return r;
         };
 
-        // 画布切换/重载重建节点时：widget 值已从快照恢复，同步端口、输入框与按钮状态
+        // 画布切换/重载重建节点时：widget 值已从快照恢复，同步端口与按钮状态
         const onConfigure = nodeType.prototype.onConfigure;
         nodeType.prototype.onConfigure = function (info) {
             const r = onConfigure ? onConfigure.apply(this, arguments) : undefined;
+            compactInputWidget(this);
             refreshSkillCombo(this);
             syncImageInputs(this);
             if (this._wpOpt) {
-                if (this._wpOpt.restoreInput) this._wpOpt.restoreInput();
-                if (this._wpOpt.syncInputLinkState) this._wpOpt.syncInputLinkState();
                 if (this._wpOpt.unloadBtnSync) this._wpOpt.unloadBtnSync();
                 if (this._wpOpt.onlyBtnSync) this._wpOpt.onlyBtnSync();
             }
+            // 重载后同样收缩到内容高度（旧快照可能存了偏大的 size[1]）
+            requestAnimationFrame(() => fitNodeHeight(this));
             return r;
         };
     },

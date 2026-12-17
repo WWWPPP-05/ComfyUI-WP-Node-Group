@@ -221,6 +221,67 @@ function genSid() {
     return `wp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+// 构造部分执行参数。
+// 部分执行依赖 queueNodeIds 里每个 id 都能在当前活动图里被解析到节点；
+// 若节点因画布切换/撤销重做/复制粘贴等被重建，node.id 会指向图上不存在的对象，
+// 前端 graphToPrompt 解析时就会读到 undefined 进而抛
+// 「Cannot read properties of undefined (reading 'output')」。
+// 因此提交前先校验节点 id 是否真实存在于当前活动图，失效则退回整图提交（不传 queueNodeIds）。
+function buildSubmitOptions(node) {
+    const graph = app.graph;
+    const id = node && node.id != null ? String(node.id) : "";
+    const inGraph = !!(graph && graph.getNodeById && id && graph.getNodeById(id) === node);
+    if (inGraph) return { queueNodeIds: [id] };
+    return {};
+}
+
+// 等一帧：让 setDirtyCanvas 触发的画布重渲染/节点序列化完成后再继续。
+// 现象：发送时先改 widget + setDirtyCanvas，若同一帧内立刻 queuePrompt，前端
+// graphToPrompt 遍历到尚未完成渲染的半初始化节点，会读到 undefined.output 崩溃
+// （报「Cannot read properties of undefined (reading 'output')」，重跑一次就好）。
+// 这里用 requestAnimationFrame + 微任务把提交推迟到渲染稳定之后，消除该竞态。
+function waitNextFrame() {
+    return new Promise((resolve) => {
+        if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        } else {
+            setTimeout(resolve, 0);
+        }
+    });
+}
+
+// 图是否已可安全序列化：主动调用 graphToPrompt 探活，返回 { ok, error }。
+// 冷启动加载工作流时节点是异步逐个初始化的，序列化器遍历到半初始化节点
+// 会读到 undefined 抛「Cannot read properties of undefined (reading 'workflow'/'output')」。
+// 这里用探活把「真的没初始化完」和「确实序列化失败」区分开。
+function probeGraphReady() {
+    const graph = app.graph;
+    if (!graph || typeof graph.graphToPrompt !== "function") return { ok: true };
+    try {
+        graph.graphToPrompt();
+        return { ok: true };
+    } catch (e) {
+        return { ok: false, error: e };
+    }
+}
+
+// 安全提交：等一帧稳定图状态后，再带部分执行参数排队。
+// 追加「图就绪」探活：若序列化仍因节点未初始化而抛错，则最多重试
+// WAIT_TIMEOUT_MS，彻底消除冷启动首次运行的竞态（第一次报错、第二次正常的现象）。
+const GRAPH_READY_TIMEOUT_MS = 4000;
+const GRAPH_READY_POLL_MS = 80;
+async function safeQueuePrompt(node) {
+    await waitNextFrame();
+    const deadline = Date.now() + GRAPH_READY_TIMEOUT_MS;
+    // 首轮立即探一次；只要抛「undefined 读属性」这类初始化竞态错，就继续等到图稳定
+    let probe = probeGraphReady();
+    while (!probe.ok && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, GRAPH_READY_POLL_MS));
+        probe = probeGraphReady();
+    }
+    await app.queuePrompt(0, 1, buildSubmitOptions(node));
+}
+
 // 把 SID 标记塞进用户输入文本开头，后端会把它剥离出来用于路由流式 token；
 // 重新生成轮次额外插入 REGEN 标记，让后端把历史截断到目标轮提问为止
 function wrapUserInputWithSid(sid, text, isRegen) {
@@ -407,7 +468,7 @@ async function doSend(node) {
         // 本节点依赖的上游（模型加载器、图片链）由服务端自动补算或走缓存。
         // 若前端版本过旧不支持第三参数，会退回整图运行（与旧行为一致）。
         const submitStartedAt = Date.now();
-        await app.queuePrompt(0, 1, { queueNodeIds: [String(node.id)] });
+        await safeQueuePrompt(node);
         // 新版前端 queuePrompt 会吞掉验证错误（只弹全局 UI、不抛异常）：
         // 检查旁路拦截记录，本轮提交失败时把具体错误转投对话框并结束等待
         if (lastPromptSubmitError && lastPromptSubmitError.time >= submitStartedAt) {
@@ -479,7 +540,7 @@ async function doRegenerate(node, msgIdx) {
 
     try {
         const submitStartedAt = Date.now();
-        await app.queuePrompt(0, 1, { queueNodeIds: [String(node.id)] });
+        await safeQueuePrompt(node);
         // 提交失败（未进入执行队列）：错误转投对话框并结束等待，按钮恢复可点支持重试
         if (lastPromptSubmitError && lastPromptSubmitError.time >= submitStartedAt) {
             g.history.push({ role: "system", content: formatPromptSubmitError(lastPromptSubmitError.data) });

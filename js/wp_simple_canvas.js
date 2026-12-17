@@ -3403,10 +3403,16 @@ class WPCanvasBoard {
     // 仅运行「画板 → 正下方直连的图像显示节点」链路（预览图像/保存图像/WP图像对比等），
     // 画板下游的其它分支（提示词对话、采样等）一律不执行
     async queuePreviewOnly() {
+        // 刷新页面后第一次触发时，工作流图可能尚未完全加载/校验完成，
+        // app.graphToPrompt() 会返回 undefined（或缺少 output/workflow 的中间态）。
+        // 直接 p.output / p.workflow 会抛 "Cannot read properties of undefined
+        // (reading 'workflow')"；这里做防御：拿不到有效 prompt 就静默返回 no-display，
+        // 下一次触发时图已就绪即可正常运行。
         const p = await app.graphToPrompt();
+        if (!p) return "no-display";
         const prompt = p.output || p.prompt || p;
         const myId = String(this.node.id);
-        if (!prompt[myId]) return "no-display";
+        if (!prompt || !prompt[myId]) return "no-display";
 
         // 1) 直连在画板输出上的图像显示节点
         const targets = new Set();
@@ -3438,7 +3444,7 @@ class WPCanvasBoard {
         for (const id of need) sub[id] = prompt[id];
         const body = { prompt: sub };
         try { if (api.clientId) body.client_id = api.clientId; } catch (err) {}
-        if (p.workflow) body.extra_data = { extra_pnginfo: { workflow: p.workflow } };
+        if (p && p.workflow) body.extra_data = { extra_pnginfo: { workflow: p.workflow } };
         const resp = await api.fetchApi("/prompt", { method: "POST", body: JSON.stringify(body) });
         if (!resp.ok) throw new Error(`运行失败 HTTP ${resp.status}`);
         return "ok";

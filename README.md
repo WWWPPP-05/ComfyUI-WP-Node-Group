@@ -1,13 +1,13 @@
 # 🐳 WP Node Group
 
-WP Node Group 是一个 ComfyUI 自定义节点包，包含 29 个实用节点，涵盖图像加载、提示词管理与预设、资产库管理、简易画板、本地 LLM 推理、全景预览、图像对比、注释便签、PSD 图层拆解与导出等综合工作流工具。
+WP Node Group 是一个 ComfyUI 自定义节点包，包含 28 个实用节点，涵盖图像加载、提示词管理与预设、资产库管理、简易画板、本地 LLM 推理、全景预览、图像对比、注释便签、PSD 图层拆解与导出、MiniMax H3 音视频生成（分段编排 / 段间衔接 / SelfLift 双采 / 视频拼接）等综合工作流工具。
 
 ##  版本信息
 
-- **当前版本**: v1.6.0
+- **当前版本**: v1.7.0
 - **更新日志**:
-  - ✅ 新增 PSD 拆解管线五件套（图层规划 / 图层精抠 / 背景补全 / 导出 / 拆解启动器）
-  - ⚡ 资产库性能优化（账本内存缓存、缩略图三级缓存、前端懒加载）
+  - ✨ 新增 MiniMax H3 音视频生成四件套（分段编排 / 段间衔接 / SelfLift 双采 / 视频拼接）
+  - 🔧 SelfLift 双采接缝根治（lift 后 DC 偏置校准 + 低清阶段 keep-mask 锚锁定，接缝无花屏、无断层）
 
 ---
 
@@ -430,6 +430,10 @@ CMAKE_ARGS="-DLLAMA_CUDA=on" pip install llama-cpp-python --force-reinstall --no
 | 🐳 WP PSD背景补全 | WP_PsdBgInpaint | 合并前景蒙版生成红标图，供 Qwen Image 生成干净背景 |
 | 🐳 WP PSD导出 | WP_PsdExport | PSD 拆解第⑤站（终点）：组装导出可编辑 PSD 文件 |
 | 🐳 WP PSD拆解 | WP_PsdSplitter | PSD 拆解管线启动器 + 管理 API |
+| 🐳 WP H3分段编排 | WP_H3SegmentDirector | MiniMax H3 音视频分段编排主节点（多段卡片式分段 + 段间自动衔接 + 出片） |
+| 🐳 WP H3段间衔接 | WP_H3SegmentBridge | H3 段间引导桥接：硬拷贝上一段尾部 + noise_mask 锥形锁定，实现分段无缝衔接 |
+| 🐳 WP H3视频拼接 | WP_H3VideoConcat | 逐段 VAE 解码后裁剪拼接，输出完整视频 + 音频（无限续接，最多 16 段） |
+| 🐳 WP H3 SelfLift双采 | WP_H3SelfLift | H3 渐进分辨率采样参数打包（低清前缀 + 3D lift / 像素锚 + 高清尾部） |
 
 > **PSD 拆解管线**：以 `workflows_psd/标准拆解管线.json` 工作流串联五件套节点，实现"单图进、可编辑 PSD 出"的全自动图层拆解。详见《docs/PSD拆解项目_交接文档.md》。
 
@@ -459,12 +463,17 @@ CMAKE_ARGS="-DLLAMA_CUDA=on" pip install llama-cpp-python --force-reinstall --no
 
 ```
 Comfyui_WP_Node_Group/
-├── __init__.py                 # 节点注册入口（29 个节点）
+├── __init__.py                 # 节点注册入口（28 个节点）
 ├── asset_library.py            # 资产库核心模块（账本缓存 + 缩略图三级缓存）
 ├── asset_output_monitor.py     # 输出监控模块
 ├── nodes/                      # 节点代码目录
 │   ├── skills/                 # 提示词对话节点的技能库（支持热重载）
 │   ├── _llama_installer.py     # llama-cpp-python 自动安装器
+│   ├── H3分段编排节点.py        # MiniMax H3 分段编排主节点
+│   ├── H3段间衔接节点.py        # H3 段间引导桥接（prev_latent 续接）
+│   ├── H3视频拼接节点.py        # H3 视频裁剪拼接（无限续接）
+│   ├── H3SelfLift采样节点.py    # H3 SelfLift 双采参数打包
+│   ├── selflift_core.py        # SelfLift 渐进采样核心算法
 │   └── *.py                    # 各节点定义 + 资产库节点.py（API 路由）
 ├── js/                         # 前端扩展（WEB_DIRECTORY，浏览器加载）
 │   ├── node_color.js           # 节点颜色（导出 HEADER_COLOR 主题色）
@@ -487,6 +496,7 @@ Comfyui_WP_Node_Group/
 │   └── vendor/                 # pannellum 全景库（按需懒加载）
 ├── workflows_psd/              # PSD 拆解标准工作流（可一键载入）
 ├── docs/                       # 开发文档（PSD 管线交接、依赖安装说明等）
+├── SELFLIFT_交接文档.md         # SelfLift 双采 + 段间引导 完整交接文档（接缝根治方案与验证记录）
 ├── data/                       # 个人数据（预设与图片，已加入 .gitignore）
 │   ├── prompt_presets.json     # 预设数据文件
 │   └── prompt_preset_images/   # 预设配图
@@ -573,6 +583,14 @@ WP Node Group Team
 ---
 
 ## 更新日志
+
+### v1.7.0 (2026-12-02)
+- ✨ 新增 MiniMax H3 音视频生成四件套：
+  - 🐳 WP H3分段编排（多段卡片式分段 + 段间 prev_latent 自动衔接 + 出片）
+  - 🐳 WP H3段间衔接（硬拷贝上一段尾部 + noise_mask 锥形锁定，分段无缝衔接）
+  - 🐳 WP H3视频拼接（逐段 VAE 解码裁剪拼接，无限续接最多 16 段）
+  - 🐳 WP H3 SelfLift双采（渐进分辨率采样：低清前缀 + 3D lift / 像素锚 + 高清尾部）
+- 🔧 SelfLift 双采接缝根治：lift 后 DC 偏置校准 + 低清阶段 keep-mask 锚锁定，消除接缝花屏与断层（详见 `SELFLIFT_交接文档.md`）
 
 ### v1.6.0 (2026-11-01)
 - ✨ 新增 PSD 拆解管线 5 个节点：

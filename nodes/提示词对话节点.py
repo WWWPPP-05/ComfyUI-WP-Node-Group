@@ -94,6 +94,19 @@ DEFAULT_SKILL = "无"
 # 超限从最旧开始按问答对丢弃，防止"技能参考文件 + 长对话"合计撑爆模型上下文
 _MAX_TOTAL_CHARS = 60000
 
+# 视觉（本地多模态）模式下更紧的字符总预算：多模态模型每张图要吃掉大量 token
+# （Qwen3-VL 一张 512px 图动辄数千 token），而纯文本字符预算完全不感知图片，
+# 若沿用 60000 会在多图 + 多轮对话时撑爆 n_ctx（触发 llama.cpp 的 Context Shift
+# 报错，视觉模式上下文位移被禁用，只能增大 n_ctx）。视觉模式额外收紧预算，
+# 把更多额度预留给图片 token，从根源降低超上下文的概率。
+_MAX_TOTAL_CHARS_VISION = 24000
+
+# 本地视觉模式单图最长边：视觉对话（提示词优化）对分辨率不敏感，压低分辨率可
+# 成倍降低每张图的视觉 token 数（token 与像素块数量近似正相关）。512 已偏大，
+# 多图 + 多轮对话时极易撑爆 n_ctx；降到 336 附近对"看图说话/描述/提炼提示词"
+# 类任务精度几乎无损失，但单图 token 可降至原来的 1/2 左右。
+_VISION_LOCAL_MAX_EDGE = 336
+
 
 def _read_text(path: str) -> str:
     """读取文本文件：优先 UTF-8，解码失败回退 GBK（兼容手写/下载的中文文件），并去掉 BOM。"""
@@ -947,7 +960,10 @@ class WpPromptAgent:
         # ---- 历史截断：轮数上限 + 与系统提示词共享的字符总预算 ----
         # 系统提示词越大（如带大量参考文件的技能），留给历史的额度越小，
         # 避免"系统+历史"合计超出本地模型上下文窗口（有 8000 字符保底）
-        history = _trim_history(history, max(1, int(最大轮数 or 60)), max(8000, _MAX_TOTAL_CHARS - len(system_text)))
+        # 视觉（本地多模态）模式收紧字符预算：图片 token 不体现在字符里，
+        # 多图 + 多轮对话时极易撑爆 n_ctx（视觉模式上下文位移被禁用，只能加大 n_ctx）
+        char_budget = _MAX_TOTAL_CHARS_VISION if (llm is not None and total_images > 0) else _MAX_TOTAL_CHARS
+        history = _trim_history(history, max(1, int(最大轮数 or 60)), max(8000, char_budget - len(system_text)))
 
         # 系统提示词为空（【无】技能、无附图、未开「仅输出内容」）时不传 system 角色，
         # 模型以纯自然对话方式回答；本地推理与线上 API 均兼容无 system 的消息列表
@@ -969,7 +985,7 @@ class WpPromptAgent:
             user_content = [{"type": "text", "text": user_text}]
             for i in range(total_images):
                 if llm is not None:
-                    img_b64, mime = _batch_image_index_to_base64(图片, i, 512), "jpeg"
+                    img_b64, mime = _batch_image_index_to_base64(图片, i, _VISION_LOCAL_MAX_EDGE), "jpeg"
                 else:
                     img_b64, mime = _image_to_base64_jpeg(图片, i), "jpeg"
                 if img_b64:

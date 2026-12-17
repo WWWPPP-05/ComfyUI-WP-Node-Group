@@ -4589,18 +4589,52 @@ function wpWidgetKeywords(fileType) {
     return kws[fileType] || kws["image"];
 }
 
+// 文件名列表型 combo 判定：widget 的候选值过半数带媒体/文本扩展名
+// （如 LoadImage 的 image 下拉 = input 目录文件名列表）。这类 combo 走官方
+// 「复制文件 → 写文件名 → 追加候选值」路径；纯枚举（ref_image_size 等）不命中。
+const WP_FILE_LIST_RE = /\.(png|jpe?g|webp|gif|bmp|tiff?|avif|jfif|mp4|webm|mov|mkv|avi|flv|wmv|ts|m4v|mp3|wav|flac|ogg|m4a|aac|txt|json|csv|srt|vtt)$/i;
+function wpIsFileNameCombo(w) {
+    const values = w && w.options && w.options.values;
+    if (!Array.isArray(values) || values.length === 0) return false;
+    let hits = 0;
+    for (const v of values) {
+        if (typeof v === "string" && WP_FILE_LIST_RE.test(v)) hits++;
+    }
+    return hits > 0 && hits * 2 >= values.length;
+}
+
 // 在节点 widgets 中查找匹配文件类型的 widget：先精确名匹配，再关键词模糊匹配
 function wpFindWidgetForFile(node, fileType) {
     if (!node || !node.widgets) return null;
+
+    // 是否可安全写入文件名：自由文本类 widget 直接放行；
+    // 枚举/下拉（combo）需要区分两类——
+    //   1. 文件名列表型 combo（如 LoadImage 的 image、VHS_LoadVideo 的 video）：
+    //      候选值是 input 目录的文件名，官方上传流程本来就是「复制文件后把文件名写进
+    //      combo 并追加到候选列表」，必须允许注入，否则资产库素材永远无法拖入节点；
+    //   2. 纯枚举型 combo（如 ref_image_size 的 "1024x1024"）：候选值不带文件扩展名，
+    //      写入 'xxx.png' 会在运行时报「Value not in list」，仍然拒绝。
+    const isWritable = (w) => {
+        if (!w) return false;
+        const type = (w.type || "").toLowerCase();
+        // 带 options.values 的 widget（combo 常见形态）：文件名列表允许，纯枚举拒绝
+        if (w.options && Array.isArray(w.options.values) && w.options.values.length > 0) {
+            return wpIsFileNameCombo(w);
+        }
+        // 明确的下拉/枚举类型但无静态候选（动态文件列表）同样允许
+        if (type === "combo" || type === "select" || type === "enum") return true;
+        return true;
+    };
+
     for (const wName of wpExactWidgetNames(fileType)) {
         const w = node.widgets.find(w => w.name === wName);
-        if (w) return w;
+        if (w && isWritable(w)) return w;
     }
     const kws = wpWidgetKeywords(fileType);
     for (const w of node.widgets) {
         if (!w.name) continue;
         const lower = w.name.toLowerCase();
-        if (kws.some(k => lower.includes(k.toLowerCase()))) return w;
+        if (kws.some(k => lower.includes(k.toLowerCase())) && isWritable(w)) return w;
     }
     return null;
 }
@@ -6339,6 +6373,22 @@ window.WPAssetLibrary = {
             
             return null;
         }
+
+        // 判断事件目标是否落在「自管理拖放的节点」内部。
+        // H3 分段编排节点（WP_H3SegmentDirector）用 DOM widget 自绘参考图槽位，
+        // 由 wp_h3_segment_director.js 的全局守卫接管拖放；本兜底若再介入，
+        // 会按 widget 名模糊命中 ref_image_size 下拉框并写入文件名，导致运行校验报
+        // 「Value not in list」。这里一旦命中即整体放弃，交给守卫处理。
+        function isSelfManagedDropTarget(target, node) {
+            if (node && node.type === "WP_H3SegmentDirector") return true;
+            // 事件目标向上冒泡：若已落在该节点的 DOM widget 容器内，同样跳过
+            let t = target;
+            while (t && t !== document) {
+                if (t.classList && t.classList.contains("wp-seg-host")) return true;
+                t = t.parentElement;
+            }
+            return false;
+        }
         
         document.addEventListener("drop", async (e) => {
             const rect = canvasEl.getBoundingClientRect();
@@ -6373,21 +6423,43 @@ window.WPAssetLibrary = {
                 const targetNode = findNodeAt(e.clientX, e.clientY, fileType);
                 if (!targetNode) return;
 
+                // 自管理拖放的节点（H3 分段编排）直接放弃，避免误写 ref_image_size 等下拉框
+                if (isSelfManagedDropTarget(e.target, targetNode)) return;
+
                 e.preventDefault();
                 e.stopPropagation();
 
-                // 文本类型：读取文本内容注入到节点
+                // 文本类型：命中自由文本 widget 时注入内容；
+                // 命中文件名列表型 combo（如文本加载节点的 .txt 下拉）时
+                // 走与媒体一致的「复制到 input + 写文件名」路径，避免把整段内容
+                // 灌进下拉框导致「Value not in list」。
                 if (fileType === "text") {
+                    const matchedWidget = wpFindWidgetForFile(targetNode, fileType);
+
+                    if (matchedWidget && wpIsFileNameCombo(matchedWidget)) {
+                        const copyResp = await fetch(copyUrl, copyOptions);
+                        const copyResult = await copyResp.json();
+                        if (copyResult.success && copyResult.file_name) {
+                            const oldValue = matchedWidget.value;
+                            matchedWidget.value = copyResult.file_name;
+                            matchedWidget.callback && matchedWidget.callback(copyResult.file_name);
+                            wpSyncMediaWidgetAfterInject(targetNode, matchedWidget, copyResult.file_name, oldValue);
+                            targetNode.setDirtyCanvas(true, true);
+                            currentApp.graph.setDirtyCanvas(true, true);
+                        } else {
+                            console.error("[WP资产库] 文本资产复制失败:", copyResult.error);
+                        }
+                        return;
+                    }
+
                     const textResp = await fetch(textUrl);
                     const textData = await textResp.json();
-                    
+
                     if (!textData.success || textData.content === undefined) {
                         console.error("[WP资产库] 读取文本内容失败:", textData.error);
                         return;
                     }
-                    
-                    const matchedWidget = wpFindWidgetForFile(targetNode, fileType);
-                    
+
                     if (matchedWidget) {
                         matchedWidget.value = textData.content;
                         matchedWidget.callback && matchedWidget.callback(textData.content);
